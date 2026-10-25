@@ -1,6 +1,7 @@
 //! A module to handle geospatial bounding boxes and basic operations.
 
 use geo::Point;
+use mac_address::MacAddress;
 
 /// A geospatial bounding box
 ///
@@ -51,13 +52,6 @@ impl TransmitterLocation {
         }
     }
 
-    /// Return the bottom left and the top right point of the rectangle.
-    pub fn points(&self) -> (Point, Point) {
-        let min = Point::new(self.min_lon, self.min_lat);
-        let max = Point::new(self.max_lon, self.max_lat);
-        (min, max)
-    }
-
     /// Add new data to the weighted average
     pub fn update(&mut self, lat: f64, lon: f64, accuracy: f64, weight: f64) -> &mut Self {
         // TODO: Add tests
@@ -81,6 +75,31 @@ impl TransmitterLocation {
         self.total_weight += weight;
 
         self
+    }
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct TransmitterLocationWithMac {
+    pub mac: MacAddress,
+    // #[sqlx(flatten)] isn't supported by query_as!, so we're duplicating the type
+
+    pub min_lat: f64,
+    pub min_lon: f64,
+    pub max_lat: f64,
+    pub max_lon: f64,
+
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy: f64,
+}
+
+
+impl TransmitterLocationWithMac {
+    /// Return the bottom left and the top right point of the rectangle.
+    pub fn points(&self) -> (Point, Point) {
+        let min = Point::new(self.min_lon, self.min_lat);
+        let max = Point::new(self.max_lon, self.max_lat);
+        (min, max)
     }
 }
 

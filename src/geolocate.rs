@@ -16,6 +16,7 @@
 //! WiFi networks are ignored if the bounding box if spans more less than 1m or
 //! more than 500m to filter out moving access points.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::{collections::BTreeSet, str::FromStr};
 
@@ -23,19 +24,23 @@ use actix_web::http::header;
 use actix_web::http::header::HeaderValue;
 use actix_web::{Error, HttpRequest, HttpResponse, error::ErrorInternalServerError, post, web};
 use anyhow::Context;
-use geo::{Distance, Haversine};
+use geo::{Centroid, MultiPoint};
+use geo::{Distance, Haversine, Point, point, algorithm::dbscan::Dbscan};
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, query, query_as};
 
+use crate::bounds::TransmitterLocationWithMac;
 use crate::geoip::MMDB;
 use crate::{
-    bounds::{Bounds, TransmitterLocation},
+    bounds::Bounds,
     model::CellRadio,
 };
 
 const SIGNAL_DROP_COEFFICIENT: f64 = 3.0;
+const MAX_GEOLOCATE_AP: usize = 250;
+const MAX_AP_DISTANCE: f64 = 500.0;
 
 /// Serde representation of the client's request
 #[derive(Debug, Deserialize, Default)]
@@ -72,7 +77,7 @@ struct CellTower {
 }
 
 // Serde representation of access points in the client's request
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct AccessPoint {
     mac_address: MacAddress,
@@ -126,6 +131,148 @@ pub struct Location {
     pub lng: f64,
 }
 
+async fn geolocate_wifi(
+    wifi_access_points: Vec<AccessPoint>,
+    pool: std::sync::Arc<sqlx::Pool<sqlx::Postgres>>,
+) -> Result<Option<LocationResponse>, actix_web::Error> {
+    // Avoid requesting database if we don't have enough APs to locate anyway
+    if wifi_access_points.len() < 2 {
+        return Ok(None);
+    }
+
+    // We cap the AP count to prevent Denial of Service
+    let wifi_access_points_truncated = &wifi_access_points[..wifi_access_points.len().min(MAX_GEOLOCATE_AP)];
+
+    let mut seen = BTreeSet::new();
+
+    let macs: Vec<MacAddress> = wifi_access_points_truncated
+        .iter()
+        .filter_map(|x| {
+            // Deduplicate MAC addresses
+            seen.insert(x.mac_address)
+                .then(|| x.mac_address)
+        })
+        .collect();
+
+    // Batch request
+    let transmitter_locations = query_as!(
+        TransmitterLocationWithMac,
+        "select mac, min_lat, min_lon, max_lat, max_lon, lat, lon, accuracy from wifi where mac = ANY($1)",
+        &macs
+    ).fetch_all(&*pool)
+    .await
+    .map_err(ErrorInternalServerError)?;
+
+    // We will need two APs at least to geolocate
+    if transmitter_locations.len() < 2 {
+        return Ok(None);
+    }
+
+    // Dbscan is intended to be used with meters, not coordinates, so we project
+    // our points using Mercator
+    // NOTE: Should we rewrite the dbscan algorithm from `geo` using Haversine
+    // to use coordinates, to avoid the current Mercator projection errors?
+    // Approximations in this code aren't necessarily an issue, because this is
+    // primarily an heuristic to filter moving AP which haven't been updated in
+    // the DB yet.
+    // We're projecting by hand as the `proj` crate is terribly slow (500ms/req
+    // instead of less than 1ms/req with our custom functions)
+    let points_xy: Vec<Point> = transmitter_locations.clone().into_iter()
+        .map(|row| {
+            let coordinates = point!(
+                x: geo::HaversineMeasure::GRS80_MEAN_RADIUS.radius() * row.lon.to_radians(),
+                y: ((row.lat.to_radians() / 2. + std::f64::consts::PI / 4.).tan()).log(std::f64::consts::E)
+                    * geo::HaversineMeasure::GRS80_MEAN_RADIUS.radius(),
+            );
+            Ok(coordinates)
+        })
+        .collect::<Result<Vec<Point>, actix_web::Error>>()?;
+
+
+    // Compute the Mercator distance distortion at the centroid, to correct the
+    // error.
+    let points_latlon = MultiPoint::new(
+        transmitter_locations.clone().into_iter()
+            .map(|row| point!(x: row.lon, y: row.lat))
+            .collect()
+    );
+    let max_ap_distance_corrected = MAX_AP_DISTANCE / (points_latlon.centroid().expect("No point found while computing centroid").y()).to_radians().cos();
+
+    // Cluster the APs
+    let labels = points_xy.dbscan(max_ap_distance_corrected, 2);
+
+    let mut counts = HashMap::new();
+    for label in labels.iter().flatten() {
+        *counts.entry(label).or_insert(0) += 1;
+    }
+
+    // Find the largest cluster, and abort Wi-Fi geolocation if no cluster was
+    // found (i.e. less than 2 APs nearby)
+    let Some((largest_cluster_label, _)) = counts
+        .iter()
+        .max_by_key(|(_, count)| *count) else {
+        return Ok(None);
+    };
+
+    // Only keep transmitters from the main cluster
+    let used_transmitters: Vec<TransmitterLocationWithMac> = transmitter_locations
+        .into_iter()
+        .zip(labels.iter())
+        .filter_map(|(transmitter, label)| {
+            if *label != Some(**largest_cluster_label) {
+                return None;
+            }
+            Some(transmitter)
+        }).collect();
+
+    // Create an hash table to link MAC addresses with signal strength (ordering
+    // is lost in the DB request)
+    let signal_strengths: HashMap<MacAddress, Option<i8>> = wifi_access_points_truncated
+        .iter()
+        .map(|ap| (ap.mac_address.clone(), ap.signal_strength))
+        .collect();
+
+    let mut latw = 0.0;
+    let mut lonw = 0.0;
+    let mut rw = 0.0;
+    let mut ww = 0.0;
+    let mut c = 0;
+    for row in used_transmitters {
+        let (min, max) = row.points();
+        let center = (min + max) / 2.0;
+        let r = Haversine.distance(min, center);
+
+        // Based on old accuracy algorithm (bounding box) as weighted
+        // average "accuracy" data can't detect moving AP
+        if (1.0..=500.0).contains(&r) {
+            // At this point, we can use the real coordinates
+            let weight = 10_f64.powf(
+                signal_strengths[&row.mac].unwrap_or_default() as f64 / (10.0 * SIGNAL_DROP_COEFFICIENT),
+            );
+
+            latw += row.lat * weight;
+            lonw += row.lon * weight;
+            rw += row.accuracy * weight;
+            ww += weight;
+            c += 1;
+        }
+    }
+
+    if c >= 2 {
+        latw /= ww;
+        lonw /= ww;
+        rw /= ww;
+
+        if latw.is_nan() || lonw.is_nan() {
+            dbg!(rw, ww);
+        } else {
+            return Ok(Some(LocationResponse::new(latw, lonw, rw)));
+        }
+    }
+
+    Ok(None)
+}
+
 /// Main entrypoint to geolocate a client.
 #[post("/v1/geolocate")]
 pub async fn service(
@@ -147,56 +294,8 @@ pub async fn service(
     };
     let pool = pool.into_inner();
 
-    let mut latw = 0.0;
-    let mut lonw = 0.0;
-    let mut rw = 0.0;
-    let mut ww = 0.0;
-    let mut c = 0;
-    let mut seen = BTreeSet::new();
-    for x in data.wifi_access_points {
-        if !seen.insert(x.mac_address) {
-            continue;
-        }
-
-        let row = query_as!(
-            TransmitterLocation,
-            "select min_lat, min_lon, max_lat, max_lon, lat, lon, accuracy, total_weight from wifi where mac = $1",
-            &x.mac_address
-        )
-        .fetch_optional(&*pool)
-        .await
-        .map_err(ErrorInternalServerError)?;
-        if let Some(row) = row {
-            let (min, max) = row.points();
-            let center = (min + max) / 2.0;
-            let r = Haversine.distance(min, center);
-
-            // Based on old accuracy algorithm (bounding box) as weighted
-            // average "accuracy" data can't detect moving AP
-            if (1.0..=500.0).contains(&r) {
-                // At this point, we can use the real coordinates
-                let weight = 10_f64.powf(
-                    x.signal_strength.unwrap_or_default() as f64 / (10.0 * SIGNAL_DROP_COEFFICIENT),
-                );
-
-                latw += row.lat * weight;
-                lonw += row.lon * weight;
-                rw += row.accuracy * weight;
-                ww += weight;
-                c += 1;
-            }
-        }
-    }
-    if c >= 2 {
-        latw /= ww;
-        lonw /= ww;
-        rw /= ww;
-
-        if latw.is_nan() || lonw.is_nan() {
-            dbg!(rw, ww);
-        } else {
-            return LocationResponse::new(latw, lonw, rw).respond();
-        }
+    if let Some(location_response) = geolocate_wifi(data.wifi_access_points.clone(), pool.clone()).await? {
+        return location_response.respond();
     }
 
     // todo: this is awful
