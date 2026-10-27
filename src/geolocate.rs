@@ -25,7 +25,7 @@ use actix_web::http::header::HeaderValue;
 use actix_web::{Error, HttpRequest, HttpResponse, error::ErrorInternalServerError, post, web};
 use anyhow::Context;
 use geo::{Centroid, MultiPoint};
-use geo::{Distance, Haversine, Point, point, algorithm::dbscan::Dbscan};
+use geo::{Distance, Haversine, point, algorithm::dbscan::Dbscan};
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -177,26 +177,26 @@ async fn geolocate_wifi(
     // the DB yet.
     // We're projecting by hand as the `proj` crate is terribly slow (500ms/req
     // instead of less than 1ms/req with our custom functions)
-    let points_xy: Vec<Point> = transmitter_locations.clone().into_iter()
-        .map(|row| {
-            let coordinates = point!(
-                x: geo::HaversineMeasure::GRS80_MEAN_RADIUS.radius() * row.lon.to_radians(),
-                y: ((row.lat.to_radians() / 2. + std::f64::consts::PI / 4.).tan()).log(std::f64::consts::E)
+    //
+    // We also need the points in the lat/lon format to determine the Mercator
+    // distortion factor at the centroid.
+    let mut points_xy = vec![];
+    let mut points_latlon = vec![];
+    for transmitter_location in transmitter_locations.clone() {
+        points_xy.push(
+             point!(
+                x: geo::HaversineMeasure::GRS80_MEAN_RADIUS.radius() * transmitter_location.lon.to_radians(),
+                y: ((transmitter_location.lat.to_radians() / 2. + std::f64::consts::PI / 4.).tan()).log(std::f64::consts::E)
                     * geo::HaversineMeasure::GRS80_MEAN_RADIUS.radius(),
-            );
-            Ok(coordinates)
-        })
-        .collect::<Result<Vec<Point>, actix_web::Error>>()?;
+            )
+        );
 
+        points_latlon.push(
+            point!(x: transmitter_location.lon, y: transmitter_location.lat)
+        )
+    }
 
-    // Compute the Mercator distance distortion at the centroid, to correct the
-    // error.
-    let points_latlon = MultiPoint::new(
-        transmitter_locations.clone().into_iter()
-            .map(|row| point!(x: row.lon, y: row.lat))
-            .collect()
-    );
-    let max_ap_distance_corrected = MAX_AP_DISTANCE / (points_latlon.centroid().expect("No point found while computing centroid").y()).to_radians().cos();
+    let max_ap_distance_corrected = MAX_AP_DISTANCE / (MultiPoint::new(points_latlon).centroid().expect("No point found while computing centroid").y()).to_radians().cos();
 
     // Cluster the APs
     let labels = points_xy.dbscan(max_ap_distance_corrected, 2);
@@ -207,7 +207,7 @@ async fn geolocate_wifi(
     }
 
     // Find the largest cluster, and abort Wi-Fi geolocation if no cluster was
-    // found (i.e. less than 2 APs nearby)
+    // found (i.e. less than 2 nearby APs)
     let Some((largest_cluster_label, _)) = counts
         .iter()
         .max_by_key(|(_, count)| *count) else {
